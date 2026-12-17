@@ -4,7 +4,7 @@
  * ============================================================================
  * LUỒNG DỮ LIỆU TỔNG QUAN:
  *   Trình duyệt ──POST──> /api/google-sheets (route Next.js, proxy) ──> GAS Web App ──> Google Sheets
- *        └── nếu route lỗi/không có ──POST text/plain──> URL GAS (NEXT_PUBLIC_GAS_URL)
+ *        └── nếu route lỗi/không có ──POST text/plain──> URL GAS (NEXT_PUBLIC_GAS_URL, nếu có cấu hình)
  *
  * CHIẾN LƯỢC CACHE (stale-while-revalidate):
  *   1. Mở trang  -> đọc cache localStorage ("dataCache") -> hiện bảng NGAY, không loading.
@@ -17,6 +17,15 @@
  * "API GET": Code.gs yêu cầu token và chỉ nhận POST, nên lấy dữ liệu bằng
  *   POST { action: "getData", username, token } -> { status, header, inputType, data }.
  *
+ * CÁC BẢN VÁ SO VỚI PHIÊN BẢN TRƯỚC:
+ *   UI mobile : input date/time không tràn viền, field không giật khi "dirty", toast cố định,
+ *               chạm dòng -> cuộn tới form (không bật bàn phím), bản đồ không chặn cuộn trang,
+ *               100dvh cho trang đăng nhập, nút lưu nhanh to hơn, phân trang tiếng Việt.
+ *   Logic     : chống thêm trùng (reset form sau khi thêm), chống dữ liệu đồng bộ cũ đè dữ liệu
+ *               vừa lưu (bộ đếm mutation), cache không giữ trạng thái chưa lưu như đã lưu,
+ *               kiểm tra ngày ngay trong form, hàng đợi lỗi gắn với người dùng, nhãn nút bản sao,
+ *               bản nháp tự bỏ khi chọn dòng khác, popup bản đồ không đóng khi đồng bộ,
+ *               Leaflet có SRI, bỏ effect trùng lặp trong RecordForm, bỏ CSS thừa.
  * ============================================================================
  */
 
@@ -27,21 +36,26 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const API_ROUTE = "/api/google-sheets"; // Route proxy phía server Next.js
-const //GAS_URL = "https://script.google.com/macros/s/AKfycby7KBvp8wrenFcvFANQsOElX1JaOo13heVuGqXGiNFHjTe1zlFmNrW8rw-yUM5jOY-s/exec";
+const API_ROUTE = "/api/google-sheets"; // Route proxy của Next.js
+const GAS_URL = process.env.NEXT_PUBLIC_GAS_URL || ""; // Để trống = không fallback gọi thẳng GAS
 const REQUEST_TIMEOUT_MS = 25000; // Quá 25 giây thì hủy request
 const PAGE_SIZE = 6; // Số dòng mỗi trang
 const BACKGROUND_SYNC_MS = 60000; // Quay lại tab sau ngần này thì đồng bộ ngầm
+const RESYNC_DELAY_MS = 1500; // Chờ bao lâu rồi đồng bộ lại nếu đang có thao tác ghi
 
 const LS_ERRORS = "errorRowState"; // localStorage: hàng đợi bản ghi lỗi
 const LS_AUTH = "authState"; // localStorage: phiên đăng nhập
 const LS_DATA = "dataCache"; // localStorage: cache dữ liệu bảng
 const LS_REMEMBER = "rememberedUser"; // localStorage: tên đăng nhập được ghi nhớ (Remember me)
+const LS_LAST_USER = "lastUser"; // localStorage: người dùng đăng nhập gần nhất (để xóa hàng đợi lỗi khi đổi người)
 
 const NONE_VALUE = "__NONE__"; // Giá trị đặc biệt của bộ lọc: "-none-" (ô trống)
 
 const LEAFLET_CSS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
 const LEAFLET_JS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+// SRI (Subresource Integrity) của Leaflet 1.9.4. Nếu bản đồ báo lỗi tải, hãy đối chiếu lại với trang hướng dẫn của Leaflet.
+const LEAFLET_CSS_SRI = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=";
+const LEAFLET_JS_SRI = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=";
 const DEFAULT_CENTER = [10.7769, 106.7009]; // TP.HCM
 
 const SIMPLE_TYPES = ["text", "date", "number", "tel", "email", "time", "url", "datetime-local", "textarea", "location"];
@@ -52,6 +66,11 @@ const AUTH_ERROR_CODES = ["UNAUTHORIZED", "TOKEN_EXPIRED"]; // Mã lỗi phiên 
  * 2. HÀM TIỆN ÍCH THUẦN TÚY (không phụ thuộc React)
  * ========================================================================== */
 const pad2 = (n) => String(n).padStart(2, "0");
+
+/** Màn hình điện thoại (<= 768px) */
+const isPhone = () => typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches;
+/** Thiết bị cảm ứng (ngón tay) */
+const isTouch = () => typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
 /** Bỏ dấu * ở cuối tiêu đề cột: "Tên*" -> "Tên" */
 const cleanLabel = (h) => String(h ?? "").replace(/\*+\s*$/, "").trim();
@@ -329,7 +348,7 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEO
 }
 
 /**
- * Gửi 1 request POST: ưu tiên route Next.js, lỗi thì fallback gọi thẳng GAS.
+ * Gửi 1 request POST: ưu tiên route Next.js, lỗi thì fallback gọi thẳng GAS (nếu có cấu hình GAS_URL).
  * - Gọi thẳng GAS dùng "text/plain" để trình duyệt không gửi preflight (tránh lỗi CORS).
  * - Không fallback khi "create" bị timeout (có thể đã ghi thành công -> tránh tạo trùng).
  */
@@ -480,7 +499,7 @@ function DataTable({ columns, records, search, onSearch, filters, onFilters, sho
                 tabIndex={0}
                 className={(r.id === selectedId ? "selected " : "") + (r.status === "error" ? "err " : "") + (r.status === "pending" ? "pending" : "")}
                 onClick={() => onSelect(r.id)}
-                onKeyDown={(e) => { if (e.key === "Enter") onSelect(r.id); }}
+                onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) onSelect(r.id); }}
               >
                 {visibleCols.map((c) => <td key={c.index}><div className="cell">{renderCell(c, r.cells[c.index], r.cells[1])}</div></td>)}
               </tr>
@@ -494,11 +513,11 @@ function DataTable({ columns, records, search, onSearch, filters, onFilters, sho
 
       {!showAll && (
         <div className="pager">
-          <button type="button" disabled={safePage === 0} onClick={() => setPage(0)}>First</button>
-          <button type="button" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>Prev</button>
+          <button type="button" disabled={safePage === 0} onClick={() => setPage(0)}>Đầu</button>
+          <button type="button" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>Trước</button>
           <span className="count">Trang {safePage + 1}/{totalPages}</span>
-          <button type="button" disabled={safePage >= totalPages - 1} onClick={() => setPage(safePage + 1)}>Next</button>
-          <button type="button" disabled={safePage >= totalPages - 1} onClick={() => setPage(totalPages - 1)}>Last</button>
+          <button type="button" disabled={safePage >= totalPages - 1} onClick={() => setPage(safePage + 1)}>Sau</button>
+          <button type="button" disabled={safePage >= totalPages - 1} onClick={() => setPage(totalPages - 1)}>Cuối</button>
         </div>
       )}
     </div>
@@ -514,13 +533,14 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
   const emptyCells = useMemo(() => columns.map(() => ""), [columns]);
   const original = record ? record.cells : emptyCells; // Bản gốc để so sánh trường đã chỉnh sửa
   const recordKey = `${record?.id ?? "__NEW__"}::${colSig}`;
-  const [values, setValues] = useState(emptyCells);
+  const [values, setValues] = useState(() => (record ? record.cells.slice() : emptyCells));
   const [errors, setErrors] = useState({});
   const [gps, setGps] = useState({});
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [prevKey, setPrevKey] = useState(recordKey);
 
-  // Đồng bộ ngay trong lúc render trước khi vẽ DOM -> tránh chớp nút quick-action 1 frame
+  // Đổi bản ghi đang chọn hoặc đổi cấu trúc cột -> nạp lại form ngay trong lúc render
+  // (tránh chớp nút quick-action 1 frame; thay thế cho useEffect trùng lặp trước đây)
   if (recordKey !== prevKey) {
     setPrevKey(recordKey);
     setValues(record ? record.cells.slice() : emptyCells);
@@ -531,24 +551,16 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
 
   const busy = record?.status === "pending";
 
-  // Đổi bản ghi đang chọn hoặc đổi cấu trúc cột -> nạp lại form
-  useEffect(() => {
-    setValues(record ? record.cells.slice() : columns.map(() => ""));
-    setErrors({});
-    setGps({});
-    setConfirmDelete(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [record?.id, colSig]);
-
   const setVal = (i, v) => {
     setValues((vs) => vs.map((x, k) => (k === i ? v : x)));
     setErrors((es) => (es[i] ? { ...es, [i]: undefined } : es));
   };
 
-  /** Kiểm tra 1 trường: bắt buộc + tọa độ hợp lệ */
+  /** Kiểm tra 1 trường: bắt buộc + ngày hợp lệ + tọa độ hợp lệ */
   const checkField = (col, val) => {
     const s = String(val ?? "").trim();
     if (col.required && !s) return "Trường này bắt buộc nhập.";
+    if (col.type === "date" && s && !dmyToIso(s)) return "Ngày không hợp lệ (cần dd/mm/yyyy). Hãy chọn lại ngày.";
     if (col.type === "location" && s && !parseLocation(s)) return "Không nhận diện được tọa độ.";
     return "";
   };
@@ -666,6 +678,7 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
               }}
               onBlur={() => { if (p) setVal(i, formatLatLng(p)); }}
             />
+            <div className="field-hint">Link rút gọn (maps.app.goo.gl) không đọc được. Hãy dán link đầy đủ hoặc tọa độ.</div>
             <div className="loc-actions">
               <button type="button" className="btn-loc" disabled={g.loading} onClick={() => requestGps(i)}>
                 {g.loading ? "Đang định vị..." : "📍 Lấy vị trí hiện tại"}
@@ -687,10 +700,13 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
     }
   };
 
+  const isDraft = record && isTempId(record.id);
+  const submitLabel = !record ? "Thêm mới" : isDraft ? "Lưu bản sao" : "Cập nhật";
+
   return (
     <form onSubmit={submit} noValidate>
-      <h2>{record ? (isTempId(record.id) ? "Bản ghi sao chép" : "Sửa bản ghi") : "Thêm bản ghi mới"}</h2>
-      <div className="form-header-id">{record && !isTempId(record.id) ? `ID: ${record.id}` : "Bản ghi mới (ID tự sinh khi lưu)"}</div>
+      <h2>{record ? (isDraft ? "Bản ghi sao chép" : "Sửa bản ghi") : "Thêm bản ghi mới"}</h2>
+      <div className="form-header-id">{record && !isDraft ? `ID: ${record.id}` : "Bản ghi mới (ID tự sinh khi lưu)"}</div>
       {fieldCols.map((col) => {
         const dirty = (values[col.index] ?? "") !== (original[col.index] ?? "");
         const err = errors[col.index];
@@ -715,8 +731,8 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
         );
       })}
       <div className="btns">
-        <button type="submit" className="btn-primary" disabled={busy}>{record ? "Cập nhật" : "Thêm mới"}</button>
-        {record && !isTempId(record.id) && <button type="button" className="btn-outline" disabled={busy} onClick={() => onCopy(values)}>Tạo bản sao</button>}
+        <button type="submit" className="btn-primary" disabled={busy}>{submitLabel}</button>
+        {record && !isDraft && <button type="button" className="btn-outline" disabled={busy} onClick={() => onCopy(values)}>Tạo bản sao</button>}
         {record && !confirmDelete && <button type="button" className="btn-outline-danger" disabled={busy} onClick={() => setConfirmDelete(true)}>Xóa</button>}
         {record && confirmDelete && (
           <>
@@ -735,7 +751,7 @@ function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
 }
 
 /* ============================================================================
- * 6. OverviewMap - bản đồ tổng quan (Leaflet, tải động từ CDN)
+ * 6. OverviewMap - bản đồ tổng quan (Leaflet, tải động từ CDN, có SRI)
  * ========================================================================== */
 let leafletPromise = null;
 
@@ -748,10 +764,14 @@ function loadLeaflet() {
       const link = document.createElement("link");
       link.rel = "stylesheet";
       link.href = LEAFLET_CSS;
+      link.integrity = LEAFLET_CSS_SRI;
+      link.crossOrigin = "";
       document.head.appendChild(link);
     }
     const script = document.createElement("script");
     script.src = LEAFLET_JS;
+    script.integrity = LEAFLET_JS_SRI;
+    script.crossOrigin = "";
     script.async = true;
     script.onload = () => (window.L ? resolve(window.L) : reject(new Error("Leaflet không khởi tạo được.")));
     script.onerror = () => { leafletPromise = null; reject(new Error("Không tải được Leaflet từ unpkg.com.")); };
@@ -774,6 +794,8 @@ function OverviewMap({ columns, allRecords, filteredRecords, selectedId, onPick 
   const layerRef = useRef(null);
   const markersRef = useRef({});
   const fitKeyRef = useRef("");
+  const openKeyRef = useRef(null); // Marker đang mở popup (để mở lại sau khi dựng lại marker)
+  const rebuildingRef = useRef(false);
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
 
@@ -799,7 +821,8 @@ function OverviewMap({ columns, allRecords, filteredRecords, selectedId, onPick 
   useEffect(() => {
     if (!ready || !containerRef.current || mapRef.current) return;
     const L = window.L;
-    const map = L.map(containerRef.current).setView(DEFAULT_CENTER, 11);
+    // Trên điện thoại: tắt kéo 1 ngón để không chặn cuộn trang (dùng 2 ngón để di chuyển/zoom)
+    const map = L.map(containerRef.current, { dragging: !L.Browser.mobile }).setView(DEFAULT_CENTER, 11);
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
@@ -815,6 +838,7 @@ function OverviewMap({ columns, allRecords, filteredRecords, selectedId, onPick 
       layerRef.current = null;
       markersRef.current = {};
       fitKeyRef.current = "";
+      openKeyRef.current = null;
     };
   }, [ready]);
 
@@ -852,17 +876,23 @@ function OverviewMap({ columns, allRecords, filteredRecords, selectedId, onPick 
   useEffect(() => {
     if (!ready || !mapRef.current || !layerRef.current) return;
     const L = window.L;
+    const keepOpen = openKeyRef.current; // Ghi nhớ popup đang mở trước khi xóa marker cũ
+    rebuildingRef.current = true;
     layerRef.current.clearLayers();
     markersRef.current = {};
     points.forEach((p) => {
       const m = L.circleMarker([p.lat, p.lng], MARKER_STYLE)
         .bindTooltip(p.label, { permanent: labels, direction: "top", offset: [0, -8], className: "osm-pin-label" })
         .bindPopup(buildPopup(p));
+      m.on("popupopen", () => { openKeyRef.current = p.key; });
+      m.on("popupclose", () => { if (!rebuildingRef.current && openKeyRef.current === p.key) openKeyRef.current = null; });
       m.addTo(layerRef.current);
       markersRef.current[p.key] = m;
     });
+    rebuildingRef.current = false;
     const fitKey = points.map((p) => p.key).join("|");
     if (fitKey !== fitKeyRef.current) { fitKeyRef.current = fitKey; fitAll(); }
+    if (keepOpen && markersRef.current[keepOpen]) markersRef.current[keepOpen].openPopup();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, points, labels]);
 
@@ -900,6 +930,7 @@ function OverviewMap({ columns, allRecords, filteredRecords, selectedId, onPick 
           <span className="count">{points.length} điểm</span>
         </div>
       </div>
+      <div className="count map-hint">Dùng 2 ngón tay để di chuyển và phóng to bản đồ.</div>
       {loadErr ? (
         <div className="msg error">{loadErr}</div>
       ) : (
@@ -950,7 +981,7 @@ function ErrorList({ errors, onToForm, onRetry, onRetryAll, onClearAll, retrying
  * 8. APP CHÍNH
  * ========================================================================== */
 const LOGIN_STYLES = {
-  shell: { position: "relative", minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "#f1f5f9" },
+  shell: { position: "relative", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "#f1f5f9" },
   card: { width: "100%", maxWidth: 380, background: "#fff", border: "1px solid #e2e8f0", borderRadius: 14, padding: 24, boxShadow: "0 8px 20px rgba(15, 23, 42, 0.06)" },
   title: { margin: "0 0 4px", fontSize: 20, fontWeight: 700, color: "#0f172a", textAlign: "center" },
   sub: { margin: "0 0 18px", fontSize: 13, color: "#64748b", textAlign: "center" },
@@ -1052,9 +1083,11 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [retrying, setRetrying] = useState(false);
   const [msg, setMsg] = useState(null);
+  const [formNonce, setFormNonce] = useState(0); // Đổi giá trị này để reset hoàn toàn form (sau khi thêm mới)
 
   const msgTimer = useRef(null);
   const scrollTimer = useRef(null);
+  const resyncTimer = useRef(null);
   const formBoxRef = useRef(null);
 
   const recordsRef = useRef([]);
@@ -1065,6 +1098,8 @@ export default function App() {
   const lastSyncRef = useRef(0);
   const deletingRef = useRef(new Set());
   const loadDataRef = useRef(null);
+  // Đếm thao tác ghi: inflight = số đang chạy, version = tăng mỗi lần bắt đầu/kết thúc
+  const mutRef = useRef({ inflight: 0, version: 0 });
 
   recordsRef.current = records;
   errorsRef.current = errors;
@@ -1077,6 +1112,7 @@ export default function App() {
   useEffect(() => () => {
     clearTimeout(msgTimer.current);
     clearTimeout(scrollTimer.current);
+    clearTimeout(resyncTimer.current);
   }, []);
 
   const notify = useCallback((type, text) => {
@@ -1084,6 +1120,15 @@ export default function App() {
     clearTimeout(msgTimer.current);
     if (type === "success") msgTimer.current = setTimeout(() => setMsg(null), 4000);
   }, []);
+
+  const beginMutation = () => { mutRef.current.inflight += 1; mutRef.current.version += 1; };
+  const endMutation = () => { mutRef.current.inflight = Math.max(0, mutRef.current.inflight - 1); mutRef.current.version += 1; };
+
+  /** Chọn dòng; đồng thời bỏ các bản nháp (bản sao chưa lưu) không còn được chọn */
+  const changeSelection = (id) => {
+    setRecords((rs) => (rs.some((r) => r.status === "draft" && r.id !== id) ? rs.filter((r) => !(r.status === "draft" && r.id !== id)) : rs));
+    setSelectedId(id);
+  };
 
   useEffect(() => {
     const checkValid = (a) => a?.token && (!a.expiresAt || Date.parse(a.expiresAt) > Date.now());
@@ -1117,14 +1162,16 @@ export default function App() {
 
   useEffect(() => { if (!booting) lsSet(LS_ERRORS, errors); }, [errors, booting]);
 
+  // Ghi cache (debounce 400ms). Nếu còn dòng chưa lưu xong -> sig = null để lần mở sau buộc đối chiếu lại với server
   useEffect(() => {
     if (booting || !auth || meta.header.length === 0) return;
     const t = setTimeout(() => {
+      const dirty = records.some((r) => !isTempId(r.id) && r.status !== "ok") || deletingRef.current.size > 0;
       lsSet(LS_DATA, {
         header: meta.header,
         inputType: meta.inputType,
         rows: records.filter((r) => !isTempId(r.id)).map((r) => r.cells),
-        sig: serverSigRef.current,
+        sig: dirty ? null : serverSigRef.current,
         savedAt: Date.now(),
       });
     }, 400);
@@ -1146,6 +1193,16 @@ export default function App() {
   }, [auth]);
 
   const handleLoggedIn = (a, remember) => {
+    // Đổi người dùng trên cùng trình duyệt -> xóa hàng đợi lỗi của người trước
+    const who = String(a.username || "").toLowerCase();
+    const last = lsGet(LS_LAST_USER, null);
+    if (last && last !== who) {
+      lsSet(LS_ERRORS, null);
+      errorsRef.current = [];
+      setErrors([]);
+    }
+    lsSet(LS_LAST_USER, who);
+
     lsSet(LS_AUTH, null, "local");
     lsSet(LS_AUTH, null, "session");
     lsSet(LS_AUTH, a, remember ? "local" : "session");
@@ -1154,13 +1211,29 @@ export default function App() {
     setAuth(a);
   };
 
+  /** Hẹn đồng bộ lại sau một khoảng ngắn (khi đang có thao tác ghi dở) */
+  const scheduleResync = useCallback((manual) => {
+    clearTimeout(resyncTimer.current);
+    resyncTimer.current = setTimeout(() => loadDataRef.current?.(manual), RESYNC_DELAY_MS);
+  }, []);
+
   const loadData = useCallback(async (manual = false) => {
     if (!auth || fetchingRef.current) return;
+    // Đang có thao tác ghi -> đợi xong mới đồng bộ, tránh dữ liệu cũ đè lên dữ liệu vừa lưu
+    if (mutRef.current.inflight > 0) { scheduleResync(manual); return; }
     fetchingRef.current = true;
     setSyncing(true);
     if (manual) setLoadError("");
     try {
+      const startVersion = mutRef.current.version;
       const res = await apiGetData(auth);
+
+      // Trong lúc chờ phản hồi có thao tác ghi bắt đầu/kết thúc -> kết quả này đã cũ, bỏ và tải lại
+      if (mutRef.current.inflight > 0 || mutRef.current.version !== startVersion) {
+        scheduleResync(manual);
+        return;
+      }
+
       const header = res.header || [];
       const inputType = res.inputType || [];
       const cols = buildColumns(header, inputType);
@@ -1195,7 +1268,7 @@ export default function App() {
       fetchingRef.current = false;
       setSyncing(false);
     }
-  }, [auth, logout, notify]);
+  }, [auth, logout, notify, scheduleResync]);
 
   loadDataRef.current = loadData;
 
@@ -1221,6 +1294,7 @@ export default function App() {
   };
 
   const sendCreate = async (tempId, cells) => {
+    beginMutation();
     patchRecord(tempId, { status: "pending" });
     try {
       const res = await apiMutate(auth, "create", tempId, cellsToData(columns, cells));
@@ -1235,10 +1309,13 @@ export default function App() {
     } catch (err) {
       patchRecord(tempId, { status: "error" });
       handleFail(err, { id: tempId, action: "create", cells });
+    } finally {
+      endMutation();
     }
   };
 
   const sendUpdate = async (id, cells) => {
+    beginMutation();
     patchRecord(id, { cells, status: "pending" });
     try {
       await apiMutate(auth, "update", id, cellsToData(columns, cells));
@@ -1248,10 +1325,13 @@ export default function App() {
     } catch (err) {
       patchRecord(id, { status: "error" });
       handleFail(err, { id, action: "update", cells });
+    } finally {
+      endMutation();
     }
   };
 
   const sendDelete = async (id, cells, isRetry = false) => {
+    beginMutation();
     const index = Math.max(0, recordsRef.current.findIndex((r) => r.id === id));
     deletingRef.current.add(id);
     if (isRetry) patchRecord(id, { status: "pending" });
@@ -1272,6 +1352,7 @@ export default function App() {
       handleFail(err, { id, action: "delete", cells });
     } finally {
       deletingRef.current.delete(id);
+      endMutation();
     }
   };
 
@@ -1281,6 +1362,7 @@ export default function App() {
       const tempCells = [tempId, ...cells.slice(1)];
       setRecords((rs) => [...rs, { id: tempId, cells: tempCells, status: "pending" }]);
       setSelectedId(null);
+      setFormNonce((n) => n + 1); // Xóa trắng form -> không thể bấm "Thêm mới" lần nữa với cùng dữ liệu
       sendCreate(tempId, tempCells);
     } else if (isTempId(existing.id)) {
       const tempCells = [existing.id, ...cells.slice(1)];
@@ -1294,14 +1376,17 @@ export default function App() {
   const handleCopy = (cells) => {
     const tempId = makeTempId();
     const tempCells = [tempId, ...cells.slice(1)];
-    setRecords((rs) => [...rs, { id: tempId, cells: tempCells, status: "draft" }]);
+    // Mỗi lúc chỉ giữ 1 bản nháp
+    setRecords((rs) => [...rs.filter((r) => r.status !== "draft"), { id: tempId, cells: tempCells, status: "draft" }]);
     setSelectedId(tempId);
     requestAnimationFrame(() => {
       formBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      const firstInput = formBoxRef.current?.querySelector("input:not([type='checkbox']):not([type='radio']), select, textarea");
-      firstInput?.focus?.({ preventScroll: true });
+      if (!isTouch()) {
+        const firstInput = formBoxRef.current?.querySelector("input:not([type='checkbox']):not([type='radio']), select, textarea");
+        firstInput?.focus?.({ preventScroll: true });
+      }
     });
-    notify("success", "Đã sao chép dữ liệu. Chỉnh sửa rồi bấm Lưu.");
+    notify("success", "Đã sao chép dữ liệu. Chỉnh sửa rồi bấm Lưu bản sao.");
   };
 
   const handleDelete = (rec) => {
@@ -1337,15 +1422,16 @@ export default function App() {
     loadData(true);
   };
 
-  /** Chọn dòng từ danh sách lỗi/bản đồ, cuộn mượt tới form và focus ô nhập đầu tiên */
+  /** Chọn dòng, cuộn mượt tới form; chỉ focus ô nhập đầu tiên trên máy không cảm ứng (tránh bật bàn phím) */
   const pickAndScroll = (id) => {
-    setSelectedId(id);
+    changeSelection(id);
     clearTimeout(scrollTimer.current);
     requestAnimationFrame(() => {
       scrollTimer.current = setTimeout(() => {
         const box = formBoxRef.current;
         if (!box) return;
         box.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (isTouch()) return;
         const firstInput = box.querySelector("input:not([type='checkbox']):not([type='radio']), select, textarea");
         if (firstInput && typeof firstInput.focus === "function") {
           try { firstInput.focus({ preventScroll: true }); } catch { /* bỏ qua nếu trình duyệt chặn */ }
@@ -1390,13 +1476,13 @@ export default function App() {
             showAll={showAll}
             onShowAll={setShowAll}
             selectedId={selectedId}
-            onSelect={setSelectedId}
+            onSelect={(id) => (isPhone() ? pickAndScroll(id) : changeSelection(id))}
             loading={syncing && noData}
           />
         </div>
 
         {msg && (
-          <div className={"msg " + msg.type} style={{ marginTop: 14 }}>
+          <div className={"msg toast " + msg.type} role="status">
             <span>{msg.text}</span>
             <button type="button" className="msg-close" onClick={() => setMsg(null)} aria-label="Đóng">×</button>
           </div>
@@ -1415,7 +1501,7 @@ export default function App() {
 
         <div className="box form-box" ref={formBoxRef}>
           {columns.length > 1 ? (
-            <RecordForm columns={columns} record={selectedRecord} onSave={handleSave} onDelete={handleDelete} onNew={() => setSelectedId(null)} onCopy={handleCopy} />
+            <RecordForm key={formNonce} columns={columns} record={selectedRecord} onSave={handleSave} onDelete={handleDelete} onNew={() => changeSelection(null)} onCopy={handleCopy} />
           ) : (
             <p className="count">{syncing ? "Đang tải cấu trúc bảng..." : "Chưa có cấu trúc cột."}</p>
           )}
@@ -1472,18 +1558,13 @@ tr.err{color:#dc2626;background:#fef2f2!important}
 .link-clear:hover:not(:disabled){background:transparent;color:#dc2626;text-decoration:underline}
 label.f{display:block;font-weight:600;font-size:14px;margin-bottom:5px}
 .req{color:#dc2626}
-fieldset{border:0;padding:0;margin:0}
-legend{font-weight:600;font-size:14px;padding:0;margin-bottom:5px}
-.field{margin-bottom:12px}
-.label-row,.legend-row{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:22px;margin-bottom:5px}
+.field{margin-bottom:12px;border-left:3px solid transparent;padding-left:8px}
+.label-row,.legend-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:22px;margin-bottom:5px}
 .label-row label.f,.legend-row{margin-bottom:0}
-.field-inline-row{display:flex;align-items:center;gap:6px;margin-bottom:6px}
-.field-inline-row>input,.field-inline-row>select{flex:1 1 auto;margin-bottom:0!important}
 .field-quick-actions{flex:0 0 auto;display:inline-flex;align-items:center;gap:4px}
 .btn-quick-save,.btn-quick-clear{flex:0 0 auto;min-height:22px;height:22px;line-height:1;padding:0 7px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap}
 .btn-quick-save{border:1px solid #04aa6d;background:#04aa6d;color:#fff;box-shadow:0 1px 2px rgba(4,170,109,.22)}
 .btn-quick-clear{border:1px solid #fca5a5;background:#fff;color:#dc2626}
-.btn-quick-save.inline,.btn-quick-clear.inline{min-height:24px;height:24px;padding:0 7px;border-radius:6px}
 .btn-quick-save:hover:not(:disabled){background:#038d5a;border-color:#038d5a}
 .btn-quick-clear:hover:not(:disabled){background:#fef2f2;border-color:#f87171}
 input,select,textarea{font:inherit;font-size:16px;color:#111827;background:#fff;border:1px solid #cbd5e1;border-radius:8px;max-width:100%}
@@ -1491,7 +1572,11 @@ input[type="text"],input[type="date"],input[type="number"],input[type="tel"],inp
 input[type="text"],input[type="date"],input[type="time"],input[type="datetime-local"],select{height:42px}
 select{-webkit-appearance:none;appearance:none;padding-right:36px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:16px}
 input:focus,select:focus,textarea:focus{outline:none;border-color:#04aa6d;box-shadow:0 0 0 3px rgba(4,170,109,.16)}
+input[type="date"],input[type="time"],input[type="datetime-local"]{-webkit-appearance:none;appearance:none;display:block;width:100%;min-width:0;max-width:100%;height:42px;text-align:left}
+input::-webkit-date-and-time-value{text-align:left;min-height:1.2em}
+input::-webkit-datetime-edit{padding:0}
 .loc-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:4px}
+.field-hint{font-size:12px;color:#6b7280;margin:0 0 4px}
 .btn-loc{min-height:36px;padding:6px 12px;font-size:13.5px;background:#eff6ff;border-color:#93c5fd;color:#1d4ed8}
 .btn-loc:hover:not(:disabled){background:#dbeafe;border-color:#60a5fa}
 .btn-loc-clear{min-height:36px;padding:6px 10px;font-size:13px;background:#fff;border-color:#fca5a5;color:#dc2626}
@@ -1510,6 +1595,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .btn-danger:hover:not(:disabled){background:#b91c1c;border-color:#b91c1c}
 .btns{display:flex;flex-wrap:wrap;gap:6px}
 .msg{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px;padding:8px 12px;border-radius:8px;border:1px solid;font-size:14px}
+.msg.toast{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:1000;max-width:560px;margin:0 auto;box-shadow:0 6px 20px rgba(0,0,0,.18)}
 .msg-close{min-height:24px;padding:0 6px;border:0;background:transparent;color:inherit;font-size:18px;line-height:1}
 .msg-close:hover:not(:disabled){background:rgba(0,0,0,.06)}
 .msg.success,.msg.info{color:#065f46;background:#ecfdf5;border-color:#a7f3d0}
@@ -1520,11 +1606,11 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .errbox button{min-height:32px;padding:4px 10px;font-size:13px}
 .map-toolbar-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .map-scope-select{width:auto!important;height:34px!important;font-size:13px!important;padding:4px 30px 4px 10px!important;margin-bottom:0!important}
+.map-hint{display:none;margin-bottom:6px}
 .osm-map-wrapper{position:relative;width:100%;height:380px;border-radius:10px;overflow:hidden;border:1px solid #cbd5e1;background:#f1f5f9}
 .osm-map-canvas{width:100%;height:100%;z-index:1}
 .osm-empty-overlay{position:absolute;inset:0;z-index:500;display:flex;align-items:center;justify-content:center;padding:16px;text-align:center;background:rgba(248,250,252,.82);color:#475569;font-size:14px;font-weight:500;pointer-events:none}
 .osm-pin-label{background:rgba(255,255,255,.95);border:1px solid #04aa6d;border-radius:6px;color:#065f46;font-weight:600;font-size:12px;padding:2px 6px;box-shadow:0 1px 3px rgba(0,0,0,.14)}
-.osm-pin-label.selected{border-color:#dc2626;color:#991b1b;background:#fef2f2}
 .osm-popup{font-family:-apple-system,BlinkMacSystemFont,Roboto,Arial,sans-serif;line-height:1.4}
 .osm-popup-title{font-weight:700;font-size:14px;color:#111827;margin-bottom:3px}
 .osm-popup-sub{font-size:12px;color:#6b7280;margin-bottom:8px}
@@ -1532,25 +1618,33 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .osm-popup-links a{color:#0284c7;text-decoration:underline}
 .osm-popup-pick-btn{width:100%;min-height:30px;padding:4px 8px;font-size:12.5px;border-radius:6px;background:#ecfdf5;border:1px solid #04aa6d;color:#065f46}
 .osm-popup-pick-btn:hover{background:#d1fae5}
-@media (max-width:600px){.app{padding:8px}.osm-map-wrapper{height:320px}.btns{display:grid;grid-template-columns:1fr 1fr}}
 h1,h2{margin:0}
-h1{font-size:18px;flex:1 1 auto}
 h2{font-size:16px}
 .top .user{font-size:14px;color:#374151}
 tr.pending{opacity:.6}
 .field-err{color:#dc2626;font-size:13px;margin-top:2px}
 .field.invalid input,.field.invalid select,.field.invalid textarea{border-color:#dc2626}
-.field.dirty{border-left:3px solid #f59e0b;padding-left:8px}
+.field.dirty{border-left-color:#f59e0b}
 .legend-text{font-weight:600;font-size:14px}
 .btn-outline{border-color:#93c5fd;color:#1d4ed8;background:#eff6ff}
 .btn-outline:hover:not(:disabled){background:#dbeafe;border-color:#60a5fa}
 .btn-outline-danger{border-color:#fca5a5;color:#dc2626}
 .btn-outline-danger:hover:not(:disabled){background:#fef2f2;border-color:#f87171}
 .osm-pin-label.selected,.leaflet-tooltip.osm-pin-label.selected{border-color:#dc2626;color:#991b1b;background:#fef2f2}
+@media (max-width:600px){
+  .app{padding:8px}
+  .osm-map-wrapper{height:320px}
+  .btns{display:grid;grid-template-columns:1fr 1fr}
+  .btn-quick-save,.btn-quick-clear{min-height:32px;height:32px;padding:0 10px;font-size:13px}
+  .cell{height:auto;max-height:66px;overscroll-behavior:contain}
+  th,td{padding:6px 8px;font-size:13px}
+  .col-filter-item select,.map-scope-select{font-size:16px!important}
+  .map-hint{display:block}
+}
 @keyframes authgate-card-enter{from{opacity:0;transform:translateY(16px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
 @keyframes authgate-orb-float{0%,100%{transform:translate3d(0,0,0)}50%{transform:translate3d(10px,-12px,0)}}
 @keyframes authgate-error-shake{25%{transform:translateX(-4px)}75%{transform:translateX(4px)}}
-.auth-shell{isolation:isolate;overflow:hidden;background:radial-gradient(circle at 20% 20%,#d1fae5 0,transparent 34%),radial-gradient(circle at 80% 75%,#dbeafe 0,transparent 36%),#f1f5f9!important}
+.auth-shell{min-height:100vh;min-height:100dvh;isolation:isolate;overflow:hidden;background:radial-gradient(circle at 20% 20%,#d1fae5 0,transparent 34%),radial-gradient(circle at 80% 75%,#dbeafe 0,transparent 36%),#f1f5f9!important}
 .auth-shell::before{content:"";position:absolute;z-index:-1;width:280px;height:280px;top:8%;right:12%;border-radius:50%;background:rgba(4,170,109,.08);filter:blur(2px);animation:authgate-orb-float 7s ease-in-out infinite}
 .auth-card{position:relative;z-index:0;animation:authgate-card-enter .45s cubic-bezier(.2,.75,.25,1) both;transition:transform .22s ease,box-shadow .22s ease}
 .auth-card:hover{transform:translateY(-3px);box-shadow:0 18px 38px rgba(15,23,42,.12)!important}
