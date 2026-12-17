@@ -27,8 +27,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-//const API_ROUTE = "/api/google-sheets"; // Route proxy phía server Next.js
-const GAS_URL = "https://script.google.com/macros/s/AKfycby7KBvp8wrenFcvFANQsOElX1JaOo13heVuGqXGiNFHjTe1zlFmNrW8rw-yUM5jOY-s/exec";
+const API_ROUTE = "/api/google-sheets"; // Route proxy phía server Next.js
+const //GAS_URL = "https://script.google.com/macros/s/AKfycby7KBvp8wrenFcvFANQsOElX1JaOo13heVuGqXGiNFHjTe1zlFmNrW8rw-yUM5jOY-s/exec";
 const REQUEST_TIMEOUT_MS = 25000; // Quá 25 giây thì hủy request
 const PAGE_SIZE = 6; // Số dòng mỗi trang
 const BACKGROUND_SYNC_MS = 60000; // Quay lại tab sau ngần này thì đồng bộ ngầm
