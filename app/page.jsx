@@ -27,7 +27,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const API_ROUTE = "/api/google-sheets"; // Route proxy phía server Next.js
+//const API_ROUTE = "/api/google-sheets"; // Route proxy phía server Next.js
 const GAS_URL = "https://script.google.com/macros/s/AKfycby7KBvp8wrenFcvFANQsOElX1JaOo13heVuGqXGiNFHjTe1zlFmNrW8rw-yUM5jOY-s/exec";
 const REQUEST_TIMEOUT_MS = 25000; // Quá 25 giây thì hủy request
 const PAGE_SIZE = 6; // Số dòng mỗi trang
@@ -87,8 +87,37 @@ function isoToDmy(iso) {
 
 /** dd/mm/yyyy (Sheet) -> yyyy-mm-dd (input date). Không hợp lệ -> "" */
 function dmyToIso(dmy) {
-  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(dmy ?? "").trim());
-  return m ? `${m[3]}-${pad2(m[1])}-${pad2(m[2])}` : "";
+  const s = String(dmy ?? "").trim();
+  if (!s) return "";
+
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (iso) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    const date = new Date(year, month - 1, day);
+    if (
+      date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day
+    ) return s;
+    return "";
+  }
+
+  const dmyMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if (!dmyMatch) return "";
+
+  const day = Number(dmyMatch[1]);
+  const month = Number(dmyMatch[2]);
+  const year = Number(dmyMatch[3]);
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) return "";
+
+  return `${dmyMatch[3]}-${pad2(month)}-${pad2(day)}`;
 }
 
 /** Chuẩn hóa mọi dạng ngày (ISO từ Sheets, dd/mm/yyyy...) về dd/mm/yyyy */
@@ -479,7 +508,7 @@ function DataTable({ columns, records, search, onSearch, filters, onFilters, sho
 /* ============================================================================
  * 5. RecordForm - form động sinh từ header + inputType
  * ========================================================================== */
-function RecordForm({ columns, record, onSave, onDelete, onNew }) {
+function RecordForm({ columns, record, onSave, onDelete, onNew, onCopy }) {
   const fieldCols = columns.slice(1);
   const colSig = useMemo(() => columns.map((c) => `${c.index}:${c.type}`).join("|"), [columns]);
   const emptyCells = useMemo(() => columns.map(() => ""), [columns]);
@@ -575,7 +604,14 @@ function RecordForm({ columns, record, onSave, onDelete, onNew }) {
       case "textarea":
         return <textarea id={id} rows={3} value={v} onChange={(e) => setVal(i, e.target.value)} />;
       case "date":
-        return <input id={id} type="date" value={dmyToIso(v)} onChange={(e) => setVal(i, isoToDmy(e.target.value))} />;
+        return (
+          <input
+            id={id}
+            type="date"
+            value={dmyToIso(v)}
+            onChange={(e) => setVal(i, isoToDmy(e.target.value))}
+          />
+        );
       case "select":
         return (
           <select id={id} value={v} onChange={(e) => setVal(i, e.target.value)}>
@@ -653,8 +689,8 @@ function RecordForm({ columns, record, onSave, onDelete, onNew }) {
 
   return (
     <form onSubmit={submit} noValidate>
-      <h2>{record ? "Sửa bản ghi" : "Thêm bản ghi mới"}</h2>
-      <div className="form-header-id">{record ? `ID: ${record.id}` : "Bản ghi mới (ID tự sinh khi lưu)"}</div>
+      <h2>{record ? (isTempId(record.id) ? "Bản ghi sao chép" : "Sửa bản ghi") : "Thêm bản ghi mới"}</h2>
+      <div className="form-header-id">{record && !isTempId(record.id) ? `ID: ${record.id}` : "Bản ghi mới (ID tự sinh khi lưu)"}</div>
       {fieldCols.map((col) => {
         const dirty = (values[col.index] ?? "") !== (original[col.index] ?? "");
         const err = errors[col.index];
@@ -679,7 +715,8 @@ function RecordForm({ columns, record, onSave, onDelete, onNew }) {
         );
       })}
       <div className="btns">
-        <button type="submit" className="btn-primary" disabled={busy}>{record ? "Lưu bản ghi" : "Thêm mới"}</button>
+        <button type="submit" className="btn-primary" disabled={busy}>{record ? "Cập nhật" : "Thêm mới"}</button>
+        {record && !isTempId(record.id) && <button type="button" className="btn-outline" disabled={busy} onClick={() => onCopy(values)}>Tạo bản sao</button>}
         {record && !confirmDelete && <button type="button" className="btn-outline-danger" disabled={busy} onClick={() => setConfirmDelete(true)}>Xóa</button>}
         {record && confirmDelete && (
           <>
@@ -1142,8 +1179,10 @@ export default function App() {
       if (pending.length) {
         const pm = new Map(pending.map((r) => [r.id, r]));
         next = next.map((r) => pm.get(r.id) || r);
-        pending.forEach((p) => { if (isTempId(p.id) && !next.some((r) => r.id === p.id)) next.push(p); });
       }
+      recordsRef.current
+        .filter((r) => isTempId(r.id))
+        .forEach((draft) => { if (!next.some((r) => r.id === draft.id)) next.push(draft); });
       const metaSig = JSON.stringify([header, inputType]);
       if (metaSig !== metaSigRef.current) { metaSigRef.current = metaSig; setMeta({ header, inputType }); }
       setRecords(next);
@@ -1250,6 +1289,19 @@ export default function App() {
     } else {
       sendUpdate(existing.id, [existing.id, ...cells.slice(1)]);
     }
+  };
+
+  const handleCopy = (cells) => {
+    const tempId = makeTempId();
+    const tempCells = [tempId, ...cells.slice(1)];
+    setRecords((rs) => [...rs, { id: tempId, cells: tempCells, status: "draft" }]);
+    setSelectedId(tempId);
+    requestAnimationFrame(() => {
+      formBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const firstInput = formBoxRef.current?.querySelector("input:not([type='checkbox']):not([type='radio']), select, textarea");
+      firstInput?.focus?.({ preventScroll: true });
+    });
+    notify("success", "Đã sao chép dữ liệu. Chỉnh sửa rồi bấm Lưu.");
   };
 
   const handleDelete = (rec) => {
@@ -1363,7 +1415,7 @@ export default function App() {
 
         <div className="box form-box" ref={formBoxRef}>
           {columns.length > 1 ? (
-            <RecordForm columns={columns} record={selectedRecord} onSave={handleSave} onDelete={handleDelete} onNew={() => setSelectedId(null)} />
+            <RecordForm columns={columns} record={selectedRecord} onSave={handleSave} onDelete={handleDelete} onNew={() => setSelectedId(null)} onCopy={handleCopy} />
           ) : (
             <p className="count">{syncing ? "Đang tải cấu trúc bảng..." : "Chưa có cấu trúc cột."}</p>
           )}
@@ -1437,7 +1489,6 @@ legend{font-weight:600;font-size:14px;padding:0;margin-bottom:5px}
 input,select,textarea{font:inherit;font-size:16px;color:#111827;background:#fff;border:1px solid #cbd5e1;border-radius:8px;max-width:100%}
 input[type="text"],input[type="date"],input[type="number"],input[type="tel"],input[type="email"],input[type="url"],input[type="time"],input[type="datetime-local"],select,textarea{width:100%;min-width:0;padding:8px 12px;display:block;margin-bottom:6px}
 input[type="text"],input[type="date"],input[type="time"],input[type="datetime-local"],select{height:42px}
-input[type="date"],input[type="time"],input[type="datetime-local"]{-webkit-appearance:none;appearance:none}
 select{-webkit-appearance:none;appearance:none;padding-right:36px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:16px}
 input:focus,select:focus,textarea:focus{outline:none;border-color:#04aa6d;box-shadow:0 0 0 3px rgba(4,170,109,.16)}
 .loc-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:4px}
@@ -1491,6 +1542,8 @@ tr.pending{opacity:.6}
 .field.invalid input,.field.invalid select,.field.invalid textarea{border-color:#dc2626}
 .field.dirty{border-left:3px solid #f59e0b;padding-left:8px}
 .legend-text{font-weight:600;font-size:14px}
+.btn-outline{border-color:#93c5fd;color:#1d4ed8;background:#eff6ff}
+.btn-outline:hover:not(:disabled){background:#dbeafe;border-color:#60a5fa}
 .btn-outline-danger{border-color:#fca5a5;color:#dc2626}
 .btn-outline-danger:hover:not(:disabled){background:#fef2f2;border-color:#f87171}
 .osm-pin-label.selected,.leaflet-tooltip.osm-pin-label.selected{border-color:#dc2626;color:#991b1b;background:#fef2f2}
