@@ -1,7 +1,3 @@
-export const metadata = {
-  title: "Welcome",
-  description: "",
-};
 
 export const viewport = {
   width: "device-width",
